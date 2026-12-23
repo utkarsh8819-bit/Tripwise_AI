@@ -5,9 +5,18 @@ from datetime import datetime
 from pydantic import BaseModel
 
 
+# tried in this order
+MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+]
+
+
 class TripPreferences(BaseModel):
     budget: str
     duration: int
+    travellers: int = 1
     start_date: datetime
     end_date: datetime
     start_location: str
@@ -21,6 +30,7 @@ class TripPreferences(BaseModel):
     walking_tolerance: Optional[str] = None
     specific_interests: Optional[dict] = None
     hidden_gems_preference: Optional[bool] = False
+    weather: Optional[str] = None
 
 
 class TripPlanner:
@@ -28,21 +38,44 @@ class TripPlanner:
     def __init__(self, api_key: str):
         self.client = genai.Client(api_key=api_key)
 
-    def _generate(self, prompt: str) -> str:
-        try:
-            response = self.client.models.generate_content(
-                model="gemini-3.6-flash",
-                contents=prompt
-            )
+    def _generate(self, prompt: str, config=None) -> str:
+        error = ""
 
-            if response.text:
-                return response.text.strip()
+        # if one model is at its limit or busy, try the next one
+        for model in MODELS:
+            try:
+                response = self.client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config=config
+                )
+                return (response.text or "").strip()
 
-            return ""
+            except Exception as e:
+                error = str(e)
+                print(f"Gemini API Error ({model}):", error)
 
-        except Exception as e:
-            print("Gemini API Error:", e)
-            return f"Error generating response: {str(e)}"
+                # other errors (bad key etc.) will not be fixed by switching
+                if not any(code in error for code in ("429", "503", "404")):
+                    break
+
+        return f"Error generating response: {error}"
+
+    def _extra_preferences(self, preferences: TripPreferences) -> str:
+        extras = preferences.specific_interests or {}
+        cuisines = ", ".join(extras.get("cuisines", [])) or "No preference"
+        amenities = ", ".join(extras.get("amenities", [])) or "No preference"
+
+        if preferences.hidden_gems_preference:
+            gems = "Yes. Include at least one hidden gem and label it (Hidden Gem)."
+        else:
+            gems = "No. Stick to well-known places."
+
+        return (
+            f"Preferred cuisines: {cuisines}\n"
+            f"Wanted hotel amenities: {amenities}\n"
+            f"Include hidden gems: {gems}"
+        )
 
     def _get_destination_info(self, destination: str) -> dict:
 
@@ -96,7 +129,11 @@ Requirements:
         )
 
         attractions = destination_info.get("attractions", [])
-        hidden_gems = destination_info.get("hidden_gems", [])
+        hidden_gems = (
+            destination_info.get("hidden_gems", [])
+            if preferences.hidden_gems_preference
+            else []
+        )
         restaurants = destination_info.get("restaurants", [])
         experiences = destination_info.get("experiences", [])
 
@@ -140,7 +177,8 @@ Create a realistic {preferences.duration}-day itinerary for:
 Destination: {preferences.destination}
 Starting Location: {preferences.start_location}
 Dates: {preferences.start_date.strftime("%Y-%m-%d")} to {preferences.end_date.strftime("%Y-%m-%d")}
-Budget: {preferences.budget}
+Travellers: {preferences.travellers}
+Total budget for the whole group: {preferences.budget}
 Purpose: {preferences.purpose}
 Travel Style: {preferences.travel_style}
 Interests: {", ".join(preferences.interests or ["General sightseeing"])}
@@ -148,8 +186,12 @@ Dietary Preferences: {", ".join(preferences.dietary_preferences or ["No restrict
 Mobility: {preferences.mobility_requirements or "No special requirements"}
 Walking Tolerance: {preferences.walking_tolerance or "Moderate"}
 Accommodation: {preferences.accommodation_type or "Mid-range"}
+{self._extra_preferences(preferences)}
 
 {style_instruction}
+
+Weather forecast for the trip dates:
+{preferences.weather or "Not available. Use typical seasonal weather and say it is not a forecast."}
 
 Destination information:
 Popular attractions: {", ".join(attractions)}
@@ -166,17 +208,20 @@ Follow these rules:
 5. Match food suggestions with dietary preferences.
 6. Respect the user's budget.
 7. Include a mix of major attractions and local experiences.
-8. Include hidden gems when requested.
+8. Follow the hidden gems, cuisine and hotel amenity preferences above. Suggest the kind of stay that has those amenities.
 9. Mention practical transportation suggestions.
 10. Include approximate activity and food costs when useful.
 11. Include some free or low-cost alternatives.
 12. Do not make the itinerary overcrowded unless the user selected Packed.
+13. Plan rooms, transport, food and activity costs for all travellers, and show both the group total and the per-person cost.
+14. Suit activities to the forecast: indoor options when rain is likely, and avoid long outdoor walks in peak heat.
 
 Use this exact structure:
 
 TRIP OVERVIEW
 - Destination:
 - Duration:
+- Travellers:
 - Purpose:
 - Travel style:
 - Budget:
@@ -199,7 +244,8 @@ BUDGET GUIDE
 - Food:
 - Transportation:
 - Activities:
-- Estimated total:
+- Estimated total (group):
+- Estimated cost per person:
 
 TRAVEL TIPS
 - Weather:
@@ -221,6 +267,7 @@ Clearly use approximate wording for costs.
     def refine_suggestions(
         self,
         preferences: TripPreferences,
+        itinerary: str,
         feedback: str
     ) -> str:
 
@@ -231,23 +278,32 @@ Improve the travel plan based on the user's feedback.
 
 Destination: {preferences.destination}
 Duration: {preferences.duration} days
-Budget: {preferences.budget}
+Travellers: {preferences.travellers}
+Total budget for the whole group: {preferences.budget}
 Purpose: {preferences.purpose}
 Travel Style: {preferences.travel_style}
 Interests: {", ".join(preferences.interests or [])}
 Dietary preferences: {", ".join(preferences.dietary_preferences or [])}
 Walking tolerance: {preferences.walking_tolerance}
 Accommodation: {preferences.accommodation_type}
+{self._extra_preferences(preferences)}
 
 The selected travel style is {preferences.travel_style}.
 Keep the revised itinerary consistent with this pace.
 
+Current itinerary:
+<itinerary>
+{itinerary}
+</itinerary>
+
 User feedback:
 {feedback}
 
-Return an improved itinerary.
-
-Keep the useful parts of the original plan, but make changes that directly address the user's feedback.
+Edit the current itinerary to address the feedback.
+- Change only what the feedback requires.
+- Copy every other day and section as it is.
+- Update the budget guide if your changes affect costs.
+- Return the complete updated itinerary, with no comments before or after it.
 
 Use this structure:
 
@@ -268,6 +324,7 @@ TRAVEL TIPS
         response = self._generate(prompt)
 
         if not response or response.startswith("Error generating"):
-            return "Sorry, I couldn't refine your itinerary right now."
+            # empty result tells the app to keep the old plan
+            return ""
 
         return response.strip()
